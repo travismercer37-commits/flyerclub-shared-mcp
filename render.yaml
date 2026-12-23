@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: flyerclub-shared-mcp
+    runtime: python
+    plan: free
+    buildCommand: "true"
+    startCommand: "python server.py"
+    healthCheckPath: /healthz
+    envVars:
+      - key: MCP_BEARER_TOKEN
+        generateValue: true
+      - key: DATABASE_PATH
+        value: /tmp/shared.db
