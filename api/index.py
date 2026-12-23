@@ -10,10 +10,7 @@ def _put(path,obj):
     from vercel import blob
     asyncio.run(blob.put_blob(path,json.dumps(obj).encode(),access="private",allow_overwrite=True,content_type="application/json",cache_control_max_age=0))
 def _all(prefix):
-    try:
-        from vercel import blob
-    except Exception as e:
-        log.info('blob unavailable %s',type(e).__name__); return []
+    from vercel import blob  # raise if unavailable: never fake empty data
     async def go():
         out=[]
         async for item in blob.query_blobs(prefix=prefix):
@@ -22,8 +19,7 @@ def _all(prefix):
                 out.append(json.loads(r.body.decode()))
             except Exception as e: log.info("skip %s %s",item.pathname,type(e).__name__)
         return out
-    try: return asyncio.run(go())
-    except Exception as e: log.info("list empty %s",type(e).__name__); return []
+    return asyncio.run(go())
 def _tasks():
     latest={}
     for t in _all("flyerclub/tasks/"):
@@ -69,6 +65,10 @@ def _validate(name,a):
         if a.get("assignee") and a["assignee"] not in {"chatgpt","muse","both"}: raise ValueError("assignee must be chatgpt, muse, or both")
     if name=="submit_result" and a.get("author") and a["author"] not in {"chatgpt","muse"}: raise ValueError("author must be chatgpt or muse")
     if name=="save_shared_note" and a.get("author") and a["author"] not in {"chatgpt","muse","user"}: raise ValueError("author must be chatgpt, muse, or user")
+    req={"create_task":["title"],"update_task_status":["task_id","status"],"submit_result":["task_id","summary"],"save_shared_note":["title","body"],"search_shared_notes":["query"]}.get(name,[])
+    for k in req:
+        if not isinstance(a.get(k),str) or not a[k].strip(): raise ValueError(f"{k} is required")
+    if "tags" in a and (not isinstance(a["tags"],list) or not all(isinstance(x,str) for x in a["tags"])): raise ValueError("tags must be a list of strings")
     return a
 
 store=Store()
@@ -108,11 +108,16 @@ class handler(BaseHTTPRequestHandler):
         b=json.dumps(o).encode(); self.send_response(c); self.send_header("Content-Type","application/json"); self.send_header("Content-Length",str(len(b))); self.end_headers(); self.wfile.write(b)
     def do_GET(self):
         p=urlparse(self.path).path
-        if p in ("/healthz","/health","/","/api","/api/index"): return self.send_json(200,{"status":"ok","service":"flyerclub-shared-mcp","tools":[t["name"] for t in TOOLS],"persistence":"vercel-blob-private"})
+        if p=="/mcp": return self.send_json(405,{"error":"POST JSON-RPC to /mcp (Streamable HTTP, stateless)"})
+        if p in ("/healthz","/health","/","/api","/api/index"): return self.send_json(200,{"status":"ok","service":"flyerclub-shared-mcp","tools":[t["name"] for t in TOOLS],"persistence":"vercel-blob-private","auth_configured":len(TOKEN)>=32,"blob_configured":bool(os.getenv("BLOB_READ_WRITE_TOKEN"))})
         return self.send_json(404,{"error":"not found"})
     def do_POST(self):
+        if urlparse(self.path).path not in ("/mcp","/api/index"): return self.send_json(404,{"error":"not found"})
         if len(TOKEN)<32 or not hmac.compare_digest(self.headers.get("Authorization",""),f"Bearer {TOKEN}"): return self.send_json(401,{"error":"unauthorized"})
-        try: req=json.loads(self.rfile.read(int(self.headers.get("Content-Length",0))) or b"{}")
+        try:
+            n=int(self.headers.get("Content-Length",0))
+            if n>1_000_000: return self.send_json(413,{"error":"body too large"})
+            req=json.loads(self.rfile.read(n) or b"{}")
         except Exception: return self.send_json(400,{"error":"parse error"})
         out=rpc(req)
         if out is None: self.send_response(202); self.end_headers(); return
