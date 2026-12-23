@@ -6,7 +6,7 @@ Auth: Authorization: Bearer $MCP_BEARER_TOKEN on /mcp. /healthz public.
 No customer sensitive data: basic guard rejects card/passport-like payloads.
 Never sends messages, bookings, or CRM changes — shared tasks/notes only.
 """
-import json, os, re, sqlite3, threading, time, uuid, logging
+import hmac, json, os, re, sqlite3, threading, time, uuid, logging
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -38,7 +38,7 @@ class Store:
     def list_tasks(self,a):
         q="SELECT * FROM tasks WHERE 1=1"; p=[]
         for k in ("status","assignee"):
-            if a.get(k): q+=f" AND {k}=?"; p.append(a[k])
+            if a.get(k): q+=f" AND ({k}=? OR {k}='both')" if k=="assignee" else f" AND {k}=?"; p.append(a[k])
         return self._rows(q+" ORDER BY created_at DESC LIMIT ?",( *p,int(a.get("limit",50))))
     def update_task_status(self,a):
         if a["status"] not in STATUSES: raise ValueError(f"status must be one of {sorted(STATUSES)}")
@@ -62,6 +62,22 @@ class Store:
         like=f"%{a['query']}%"
         return self._rows("SELECT * FROM notes WHERE title LIKE ? OR body LIKE ? OR tags LIKE ? ORDER BY created_at DESC LIMIT ?",(like,like,like,int(a.get("limit",50))))
 
+
+def _validate(name,a):
+    # merged from ChatGPT package: strict enums, caps, limit clamp
+    a=dict(a or {})
+    for k in ("assignee","author","created_by","priority","status"):
+        if isinstance(a.get(k),str): a[k]=a[k].lower()
+    if "limit" in a: a["limit"]=max(1,min(int(a["limit"]),100))
+    for k,cap in [("title",200),("description",10000),("summary",20000),("details",20000),("body",10000),("query",200)]:
+        if isinstance(a.get(k),str): a[k]=a[k][:cap]
+    if name=="create_task":
+        if a.get("priority","normal") not in {"low","normal","high"}: raise ValueError("priority must be low, normal, or high")
+        if a.get("assignee") and a["assignee"] not in {"chatgpt","muse","claude","both"}: raise ValueError("assignee must be chatgpt, muse, claude, or both")
+    if name=="submit_result" and a.get("author") and a["author"] not in {"chatgpt","muse","claude"}: raise ValueError("author must be chatgpt, muse, or claude")
+    if name=="save_shared_note" and a.get("author") and a["author"] not in {"chatgpt","muse","claude","user"}: raise ValueError("author must be chatgpt, muse, claude, or user")
+    return a
+
 store=Store(DB_PATH)
 def S(props,req): return {"type":"object","properties":props,"required":req}
 STR={"type":"string"}
@@ -79,7 +95,7 @@ FUNCS={t["name"]:getattr(store,t["name"]) for t in TOOLS}
 def call_tool(name,args):
     if name not in FUNCS: raise ValueError(f"unknown tool {name}")
     if SENSITIVE.search(json.dumps(args)): raise ValueError("rejected: possible passport/payment data — do not store sensitive customer data")
-    return FUNCS[name](args or {})
+    return FUNCS[name](_validate(name,args))
 
 def rpc(req):
     mid=req.get("id"); method=req.get("method",""); params=req.get("params") or {}
@@ -113,7 +129,7 @@ class H(BaseHTTPRequestHandler):
         return self.send_json(404,{"error":"not found"})
     def do_POST(self):
         if urlparse(self.path).path!="/mcp": return self.send_json(404,{"error":"not found"})
-        if TOKEN and self.headers.get("Authorization","")!=f"Bearer {TOKEN}":
+        if (not TOKEN or len(TOKEN)<32) or not hmac.compare_digest(self.headers.get("Authorization",""),f"Bearer {TOKEN}"):
             return self.send_json(401,{"error":"unauthorized"})
         if not TOKEN: log.warning("MCP_BEARER_TOKEN unset — dev mode, do not deploy like this")
         try: req=json.loads(self.rfile.read(int(self.headers.get("Content-Length",0))) or b"{}")
